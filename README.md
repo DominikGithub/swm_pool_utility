@@ -208,6 +208,8 @@ docker compose exec daily-stats /app/daily-stats --once
 
 The `ml-training` service runs as a daemon: it retrains all pool models on startup, then repeats every 24 hours. The `ml-prediction` service detects updated `.joblib` files at the start of the next 10-minute cycle and hot-reloads them — no restart needed.
 
+Each model file stores the feature version it was trained with (`FEATURE_VERSION` in `train.py` and `predict.py`, currently 2: calendar features in Berlin time). `ml-prediction` only uses models of its own version and logs `Skipping …: feature version …` for the others, so after an update that changes the features it waits (keeping the previous forecasts in the database) until `ml-training` has retrained on startup — a few minutes — instead of feeding new features into old models.
+
 To force an immediate retrain (retrains now, then resumes the daily schedule):
 
 ```bash
@@ -286,57 +288,70 @@ A bar at 50% width means the model expects roughly a 10% swing in either directi
 ### Model Architecture
 
 Per-pool **RandomForestRegressor** (one model per pool), trained on:
-- **Temporal features** — hour, day-of-week, day-of-year, season, is-weekend, is-holiday, days-to-holiday
+- **Temporal features** — hour, day-of-week, day-of-year, season, is-weekend, is-holiday, days-to-holiday, all in Berlin local time (so the daily pattern does not shift by an hour at the daylight-saving changes)
 - **Weather features** — temperature, wind speed, precipitation, cloud cover
 - **Lag features** — utilization at 10/20/30/60 minutes ago, 30-minute and 1-hour rolling means, change/momentum, acceleration
 - **Seasonality feature** — `avg_weekday_delta`: typical utilization change over the next 30 min at this weekday+time of day, derived from `daily_avg_cache`
 
 Prediction horizon: 2 hours ahead in 10-minute steps (12 steps per cycle). The service extracts step +1h and +2h, computes the delta from current utilization, and stores `delta_1h`, `delta_2h`, and `trend_strength` per pool.
 
+Training and prediction put the readings on the same 10-minute grid (`snap_to_grid` in both scripts: the scraper writes in the first seconds of a slot, e.g. 14:00:09, and is counted as 14:00). Every lag and rolling window therefore means the same in both, and the forecast starts from the newest reading.
+
 ### Model Training
 
+Each pool's model is first fitted on the oldest 80 % of its rows and scored on the newest 20 % (the `MAE` / `R²` in the log). The model that is saved is then refitted on **all** rows, so it also knows the most recent weeks.
+
 ```
-Loaded 87054 rows for 17 pools
-Loaded 965 weather rows
-Loaded 10200 daily-avg cache entries
-After feature engineering: 44613 rows
-  Train: 8868 rows, Val: 2217 rows  (80/20 split)
-  Training RandomForest for 'Olympia-Schwimmhalle' on 8868 samples...
+Loaded 368686 rows for 17 pools
+Loaded 5093 weather rows
+Loaded 17136 daily-avg cache entries
+After feature engineering: 363696 rows
+  Train: 9042 rows, Val: 2261 rows  (80/20 split)
+  Training RandomForest for 'Dante-Winter-Warmfreibad' on 9042 samples...
 
 Example feature distribution:
-  Olympia-Schwimmhalle — delta MAE: 0.62pp, RMSE: 0.99pp, R²: 0.531
+  Dante-Winter-Warmfreibad — delta MAE: 0.50pp, RMSE: 0.87pp, R²: 0.733
+  Refitting on all 11303 rows for the saved model...
   Feature importances:
-    util_momentum             0.1852  ████████████████████████████████████████████████████████
-    hour                      0.1492  █████████████████████████████████████████████
-    avg_weekday_delta         0.1477  ████████████████████████████████████████████
-    util_change_30m           0.1311  ███████████████████████████████████████
-    util_lag_60m              0.0636  ███████████████████
-    util_lag_30m              0.0522  ████████████████
-    day_of_year               0.0488  ███████████████
-    util_rolling_30m          0.0426  █████████████
-    minute                    0.0336  ██████████
-    util_accel                0.0282  ████████
-    util_rolling_1h           0.0249  ███████
-    util_lag_10m              0.0193  ██████
-    util_lag_20m              0.0149  ████
-    wind_speed                0.0132  ████
-    util_change_10m           0.0128  ████
-    temperature               0.0125  ████
-    day_of_week               0.0123  ████
-    cloud_cover               0.0070  ██
-    is_weekend                0.0006  █
-    is_holiday                0.0004  █
-    precipitation             0.0001  █
-    season                    0.0000  █
+    minute                    0.2635  ███████████████████████████████████████████████████████████████████████████████
+    day_of_year               0.1546  ██████████████████████████████████████████████
+    util_momentum             0.1096  █████████████████████████████████
+    hour                      0.0881  ██████████████████████████
+    avg_weekday_delta         0.0610  ██████████████████
+    util_lag_10m              0.0557  █████████████████
+    temperature               0.0506  ███████████████
+    util_lag_60m              0.0453  ██████████████
+    season                    0.0432  █████████████
+    util_rolling_30m          0.0271  ████████
+    util_rolling_1h           0.0160  █████
+    util_change_30m           0.0158  █████
+    cloud_cover               0.0135  ████
+    util_change_10m           0.0104  ███
+    wind_speed                0.0103  ███
+    util_accel                0.0103  ███
+    util_lag_30m              0.0101  ███
+    util_lag_20m              0.0077  ██
+    day_of_week               0.0049  █
+    is_weekend                0.0014  █
+    is_holiday                0.0007  █
+    precipitation             0.0002  █
     days_to_holiday           0.0000  █
 === Summary ===
-  Bad Giesing-Harlaching    MAE=0.9%   R²=0.476
-  Cosimawellenbad           MAE=0.7%   R²=0.359
-  Dante-Winter-Warmfreibad  MAE=0.3%   R²=0.468
-  Michaelibad               MAE=0.8%   R²=0.354
-  Müller’sches Volksbad     MAE=1.2%   R²=0.367
-  Nordbad                   MAE=0.9%   R²=0.407
-  Olympia-Schwimmhalle      MAE=0.6%   R²=0.531
-  Südbad                    MAE=1.1%   R²=0.333
-  Westbad                   MAE=0.6%   R²=0.291
+  Bad Giesing-Harlaching    MAE=1.5%   R²=0.187
+  Cosimawellenbad           MAE=1.2%   R²=0.202
+  Dante-Winter-Warmfreibad  MAE=0.5%   R²=0.733
+  Dantebad                  MAE=0.1%   R²=0.094
+  Freibad West              MAE=0.1%   R²=0.310
+  Michaeli-Freibad          MAE=0.0%   R²=0.380
+  Michaelibad               MAE=1.3%   R²=0.384
+  Müller’sches Volksbad     MAE=1.6%   R²=0.419
+  Naturbad Georgenschwaige  MAE=0.0%   R²=-1.784
+  Naturbad Maria Einsiedel  MAE=0.0%   R²=-0.851
+  Nordbad                   MAE=2.0%   R²=0.237
+  Olympia-Schwimmhalle      MAE=1.1%   R²=0.455
+  Prinzregentenbad          MAE=0.1%   R²=0.176
+  Schyrenbad                MAE=0.1%   R²=0.233
+  Südbad                    MAE=1.6%   R²=0.310
+  Ungererbad                MAE=0.0%   R²=-0.349
+  Westbad                   MAE=0.9%   R²=0.403
 ```

@@ -34,6 +34,12 @@ PREDICTION_INTERVAL_MINUTES = 10
 PREDICTION_INTERVALS_1H = 60 // PREDICTION_INTERVAL_MINUTES  # 1 hour ahead  → preds index PREDICTION_INTERVALS_1H-1
 PREDICTION_INTERVALS_2H = 120 // PREDICTION_INTERVAL_MINUTES  # 2 hours ahead → preds index PREDICTION_INTERVALS_2H-1
 MODEL_VERSION = datetime.now().strftime("%Y%m%d%H%M%S")
+# Must match FEATURE_VERSION in ml-training/train.py.  Model files built for
+# another version are skipped, so a feature change never mixes old models with
+# new features (ml-training retrains on startup and the new files hot-reload).
+#   1: temporal features in UTC (model files were bare estimators)
+#   2: temporal features in Europe/Berlin local time
+FEATURE_VERSION = 2
 FEATURE_COLS = [
     "hour", "minute", "day_of_week", "day_of_year", "season",
     "is_weekend", "is_holiday", "days_to_holiday",
@@ -112,11 +118,17 @@ def load_models():
         raw = fname.replace("pool_", "").replace(".joblib", "")
         path = os.path.join(MODEL_DIR, fname)
         try:
-            model = joblib.load(path)
-            models[raw] = model
-            print(f"  Loaded model: {raw}")
+            bundle = joblib.load(path)
         except Exception as e:
             print(f"  Failed to load {fname}: {e}")
+            continue
+        version = bundle.get("feature_version") if isinstance(bundle, dict) else 1
+        if version != FEATURE_VERSION:
+            print(f"  Skipping {fname}: feature version {version}, expected {FEATURE_VERSION} "
+                  f"(waiting for ml-training to retrain it)")
+            continue
+        models[raw] = bundle["model"]
+        print(f"  Loaded model: {raw}")
 
     # Map normalized names to DB pool names
     conn = sqlite3.connect(DB_PATH)
@@ -159,9 +171,25 @@ def load_latest_readings():
     latest = {}
     for pool_name, grp in df.groupby("name"):
         grp = grp.sort_values("dtime")
-        readings = grp.tail(40).sort_values("dtime")
-        latest[pool_name] = readings.tail(40).reset_index(drop=True)
+        latest[pool_name] = snap_to_grid(grp.tail(40)[["dtime", "utilization"]])
     return latest
+
+
+def snap_to_grid(readings):
+    """Floor reading timestamps to their 10-minute slot, keeping the last reading
+    of each slot.
+
+    The scraper writes in the first seconds of a slot (e.g. 14:00:09), while the
+    forecast steps sit exactly on the grid (now is floored, so the first step is
+    14:10:00).  build_features looks up "the reading at or before ft − 10 min",
+    i.e. at or before 14:00:00, which on raw timestamps skipped the newest
+    reading and anchored every forecast on the reading from 10 minutes earlier.
+    ml-training/train.py snaps its readings the same way, so every lag and
+    rolling window covers the same readings in training and serving.
+    """
+    snapped = readings.assign(dtime=readings["dtime"].dt.floor("10min"))
+    snapped = snapped.drop_duplicates("dtime", keep="last")
+    return snapped.reset_index(drop=True)
 
 
 # ── Load weather forecast ────────────────────────────────────────────────────
@@ -206,15 +234,20 @@ def build_features(pool_name, ft, wf, readings, hol_set, avg_cache):
     recent_1h = readings[readings["dtime"] >= ft - timedelta(hours=1)]["utilization"]
     util_rolling_1h = recent_1h.mean() if len(recent_1h) > 0 else util_t10
 
+    # Calendar features in Berlin wall-clock time, as in train.py: opening hours
+    # and visiting habits follow local time, so a UTC hour would shift the daily
+    # pattern by one hour at every daylight-saving change.
+    local = ft.tz_localize("UTC").tz_convert(BERLIN)
+    doy = local.dayofyear
     return {
-        "hour": ft.hour,
-        "minute": ft.minute,
-        "day_of_week": ft.weekday(),
-        "day_of_year": ft.dayofyear,
-        "is_weekend": 1 if ft.weekday() >= 5 else 0,
-        "season": 0 if ft.dayofyear <= 59 or ft.dayofyear > 334 else (1 if ft.dayofyear <= 151 else (2 if ft.dayofyear <= 243 else 3)),
-        "is_holiday": is_holiday(ft, hol_set),
-        "days_to_holiday": days_to_nearest_holiday(ft, hol_set),
+        "hour": local.hour,
+        "minute": local.minute,
+        "day_of_week": local.weekday(),
+        "day_of_year": doy,
+        "is_weekend": 1 if local.weekday() >= 5 else 0,
+        "season": 0 if doy <= 59 or doy > 334 else (1 if doy <= 151 else (2 if doy <= 243 else 3)),
+        "is_holiday": is_holiday(local, hol_set),
+        "days_to_holiday": days_to_nearest_holiday(local, hol_set),
         "temperature": wf["temperature"],
         "wind_speed": wf["wind_speed"],
         "precipitation": wf["precipitation"],
@@ -399,8 +432,11 @@ def main():
 
     models = load_models()
     if not models:
-        print("No models found in", MODEL_DIR)
-        sys.exit(1)
+        print("No usable models found in", MODEL_DIR)
+        if not args.daemon:
+            sys.exit(1)
+        # The daemon keeps running: the loop below reloads as soon as
+        # ml-training writes model files (e.g. after a feature version change).
 
     print(f"Loaded {len(models)} model(s)")
 

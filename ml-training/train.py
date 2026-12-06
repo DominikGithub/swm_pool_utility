@@ -34,6 +34,14 @@ DB_PATH = os.environ.get("DB_PATH", "/data/swm_pool_utility.db")
 MODEL_DIR = os.environ.get("MODEL_DIR", "/models")
 os.makedirs(MODEL_DIR, exist_ok=True)
 
+BERLIN = ZoneInfo("Europe/Berlin")
+
+# Saved with every model; ml-prediction/predict.py only uses models whose
+# version matches its own.  Bump it whenever a feature changes meaning.
+#   1: temporal features in UTC (model files were bare estimators)
+#   2: temporal features in Europe/Berlin local time
+FEATURE_VERSION = 2
+
 FEATURE_COLS = [
     "hour", "minute", "day_of_week", "day_of_year", "season",
     "is_weekend", "is_holiday", "days_to_holiday",
@@ -80,10 +88,15 @@ def days_to_nearest_holiday(dt, holiday_set, window=7):
 # ── Temporal feature engineering ─────────────────────────────────────────────
 
 def add_temporal_features(df):
-    df["hour"] = df["dtime"].dt.hour
-    df["minute"] = df["dtime"].dt.minute
-    df["day_of_week"] = df["dtime"].dt.dayofweek
-    df["day_of_year"] = df["dtime"].dt.dayofyear
+    # dtime is naive UTC.  Calendar features use Berlin wall-clock time (as
+    # predict.py does): opening hours and visiting habits follow local time, so
+    # a UTC hour would shift the whole daily pattern by one hour at every
+    # daylight-saving change.
+    local = df["dtime"].dt.tz_localize("UTC").dt.tz_convert(BERLIN)
+    df["hour"] = local.dt.hour
+    df["minute"] = local.dt.minute
+    df["day_of_week"] = local.dt.day_of_week
+    df["day_of_year"] = local.dt.day_of_year
     df["is_weekend"] = (df["day_of_week"] >= 5).astype(int)
 
     def get_season(doy):
@@ -93,10 +106,10 @@ def add_temporal_features(df):
         return 3  # autumn
     df["season"] = df["day_of_year"].apply(get_season)
 
-    years = df["dtime"].dt.year.unique()
+    years = local.dt.year.unique()
     hol_set = get_german_holidays(list(years))
-    df["is_holiday"] = df["dtime"].apply(lambda t: is_holiday(t, hol_set))
-    df["days_to_holiday"] = df["dtime"].apply(lambda t: days_to_nearest_holiday(t, hol_set))
+    df["is_holiday"] = local.apply(lambda t: is_holiday(t, hol_set))
+    df["days_to_holiday"] = local.apply(lambda t: days_to_nearest_holiday(t, hol_set))
     return df
 
 
@@ -122,7 +135,6 @@ def join_weather(df, weather_df):
 
 # ── Historical weekday-average trend ─────────────────────────────────────────
 
-BERLIN = ZoneInfo("Europe/Berlin")
 SLOTS_PER_WEEK = 1008  # 7 days × 144 ten-minute slots
 
 
@@ -195,6 +207,22 @@ def add_avg_weekday_delta(df, avg_cache, steps_ahead=3):
 # Rows whose lags cannot be resolved within LAG_TOLERANCE are left as NaN and
 # dropped downstream, so the model only ever learns from truthful lag features
 # rather than from a value borrowed out of the wrong time slot.
+#
+# The readings are snapped to the 10-minute grid first (snap_to_grid, called by
+# load_training_data), exactly as predict.py snaps the live readings.  On raw
+# timestamps a few seconds of scrape jitter decided whether the reading at the
+# far edge of a rolling window fell inside it, so util_rolling_30m averaged
+# 2 or 3 readings and util_rolling_1h 5 or 6 — about a quarter of the rows did
+# not match what serving computes.  On the grid every offset is exact.
+
+
+def snap_to_grid(df):
+    """Floor reading timestamps to their 10-minute slot, keeping the last
+    reading per pool and slot (mirrors predict.py's snap_to_grid)."""
+    df = df.sort_values(["pool_name", "dtime"])
+    df = df.assign(dtime=df["dtime"].dt.floor("10min"))
+    return df.drop_duplicates(["pool_name", "dtime"], keep="last").reset_index(drop=True)
+
 
 # Half a scrape interval.  Matching is NEAREST within this tolerance, not
 # backward-only: the cadence jitters either side of ten minutes (April 2026
@@ -305,6 +333,7 @@ def load_training_data(pool_name=None):
 
     df["utilization"] = 100 - df["utility"]
     df = df.rename(columns={"name": "pool_name"})
+    df = snap_to_grid(df)
 
     pool_names = df["pool_name"].unique()
     print(f"Loaded {len(df)} rows for {len(pool_names)} pool(s): {list(pool_names)}")
@@ -349,11 +378,10 @@ def split_train_val(df, val_fraction=0.20):
     return train, val
 
 
-def train_pool(df, pool_name):
-    train, val = split_train_val(df)
-
-    X_train = train[FEATURE_COLS].values
-    X_val   = val[FEATURE_COLS].values
+def fit_model(df):
+    """Fit one RandomForest on df: delta target, recency weights anchored at
+    df's newest row."""
+    X = df[FEATURE_COLS].values
 
     # Target: change from the most recent reading (delta), not absolute utilization.
     #
@@ -371,8 +399,7 @@ def train_pool(df, pool_name):
     #
     # At inference, predicted_delta + current_util = predicted_absolute_util,
     # so the external API/frontend contract is unchanged.
-    y_train = (train["utilization"] - train["util_lag_10m"]).fillna(0).values
-    y_val   = (val["utilization"]   - val["util_lag_10m"]).fillna(0).values
+    y = (df["utilization"] - df["util_lag_10m"]).fillna(0).values
 
     # Recency weighting: exponential decay with a 1-hour half-life so the model
     # fits the most recent measured trend much more tightly than historical averages.
@@ -387,12 +414,13 @@ def train_pool(df, pool_name):
     #
     # The floor keeps enough historical samples for the model to learn the broad
     # daily/weekly patterns; the steep decay ensures the live trend dominates.
+    # "Now" is df's newest row, so for the saved model (fitted on all data)
+    # the weights favour the latest readings.
     WEIGHT_FLOOR = 0.05
-    max_dtime = train["dtime"].max()
-    hours_old = (max_dtime - train["dtime"]).dt.total_seconds() / 3600
+    max_dtime = df["dtime"].max()
+    hours_old = (max_dtime - df["dtime"]).dt.total_seconds() / 3600
     sample_weights = np.maximum(WEIGHT_FLOOR, np.power(2.0, -hours_old.values))
 
-    print(f"  Training RandomForest for '{pool_name}' on {len(X_train)} samples...")
     model = RandomForestRegressor(
         n_estimators=100,
         max_depth=10,
@@ -401,8 +429,27 @@ def train_pool(df, pool_name):
         n_jobs=-1,
         random_state=42,
     )
-    model.fit(X_train, y_train, sample_weight=sample_weights)
+    model.fit(X, y, sample_weight=sample_weights)
+    return model
 
+
+def train_pool(df, pool_name, final=True):
+    """Validate on a chronological 80/20 split, then (final=True) refit on all
+    rows for the model that gets saved.
+
+    The validation model never sees the newest 20 % (about seven weeks after
+    eight months of recording).  Saving it would leave the deployed model
+    blind to exactly the most recent behaviour, e.g. the hourly arrival
+    booking SWM introduced on 2026-09-22, and would anchor its recency
+    weights at the end of the split instead of at the latest reading.
+    """
+    train, val = split_train_val(df)
+
+    print(f"  Training RandomForest for '{pool_name}' on {len(train)} samples...")
+    model = fit_model(train)
+
+    X_val = val[FEATURE_COLS].values
+    y_val = (val["utilization"] - val["util_lag_10m"]).fillna(0).values
     y_pred = model.predict(X_val)
     mae  = mean_absolute_error(y_val, y_pred)
     rmse = np.sqrt(mean_squared_error(y_val, y_pred))
@@ -411,6 +458,10 @@ def train_pool(df, pool_name):
     # Note: MAE/R² now measure delta-prediction quality, not absolute.
     # Expect R² 0.3–0.7 (much harder than absolute) and MAE 1–4pp.
     print(f"  {pool_name} — delta MAE: {mae:.2f}pp, RMSE: {rmse:.2f}pp, R²: {r2:.3f}")
+
+    if final:
+        print(f"  Refitting on all {len(df)} rows for the saved model...")
+        model = fit_model(df)
 
     # Feature importances — sorted descending so you can see what the model relies on.
     importances = sorted(zip(FEATURE_COLS, model.feature_importances_), key=lambda x: -x[1])
@@ -436,12 +487,12 @@ def run_training(pool_name=None, validate_only=False):
     results = {}
     for pool in sorted(pool_names):
         pool_df = df[df["pool_name"] == pool].copy()
-        model, metrics = train_pool(pool_df, pool)
+        model, metrics = train_pool(pool_df, pool, final=not validate_only)
         results[pool] = metrics
 
         if not validate_only:
             out_path = os.path.join(MODEL_DIR, f"pool_{pool.replace(' ', '_').replace('-', '_')}.joblib")
-            joblib.dump(model, out_path)
+            joblib.dump({"model": model, "feature_version": FEATURE_VERSION}, out_path)
             print(f"  Saved: {out_path}")
 
     print("\n=== Summary ===")
