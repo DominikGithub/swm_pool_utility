@@ -183,7 +183,7 @@ func initDB() {
 // A failure is returned instead of carrying on with an empty cache: on
 // 2026-11-21 that let getOrCreatePoolID insert "Müller'sches Volksbad" next
 // to the stored "Müller’sches Volksbad", and every later run then wrote the
-// readings to the new, empty pool (repaired by migration 020).
+// readings to the new, empty pool (since repaired in the database).
 func loadPoolIDs() error {
 	rows, err := db.Query("SELECT id, name FROM pools ORDER BY id")
 	if err != nil {

@@ -278,8 +278,7 @@ def add_lag_features(df):
         grp = grp.sort_values("dtime").copy()
 
         # reindex/rolling need a unique, monotonic DatetimeIndex.  track_pools
-        # has UNIQUE(pool_id, dtime) since migration 015, so this only guards
-        # against a pre-migration database.
+        # has UNIQUE(pool_id, dtime), so this is only a cheap safety net.
         series = grp.set_index("dtime")["utilization"]
         series = series[~series.index.duplicated(keep="first")]
 

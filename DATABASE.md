@@ -2,7 +2,7 @@
 
 SQLite database stored in a Docker volume (`db_data`), which is mounted to the host system at `/var/lib/docker/volumes/swm_pool_utility_db_data/_data`. Inside the containers the file is `/data/swm_pool_utility.db`.
 
-A fresh database is created by the one-shot `db-init` service in [`docker-compose.yml`](docker-compose.yml). That command is the source of truth for the schema of a new install. Existing databases are brought up to date with the scripts in [`migrations/`](#migrations).
+A fresh database is created by the one-shot `db-init` service in [`docker-compose.yml`](docker-compose.yml). That command is the source of truth for the schema of a new install. Changes to an existing database are made with migration scripts, see [Migrations](#migrations).
 
 ## Entity-relationship diagram
 
@@ -92,7 +92,7 @@ erDiagram
 - **Timestamps** are stored as UTC text in the form `YYYY-MM-DD HH:MM:SS`. The writers set them explicitly; conversion to Europe/Berlin happens at read time in the API and the aggregator. The one exception is `daily_avg_cache.slot_index`, which is computed in Berlin wall-clock time.
 - **`utility` vs. utilization.** `track_pools.utility` stores what SWM reports: *capacity remaining*, where 100 means empty or closed. Every derived value (`daily_avg_cache.*_utilization`, all `predictions` columns) is *utilization*, `100 − utility`, where 100 means full.
 - **Closed pools** are stored as `utility = 100`. Some pools report 0 when closed; the scraper maps that to 100 before inserting.
-- **Pool names** are normalised to one canonical spelling by the scraper (migration 007), because `predictions` and the API match pools by name. The canonical form folds the typographic apostrophes ‘ and ’ to a plain `'`, and the stored names use that form (migration 020), e.g. `Müller'sches Volksbad`.
+- **Pool names** are normalised to one canonical spelling by the scraper, because `predictions` and the API match pools by name. The canonical form folds the typographic apostrophes ‘ and ’ to a plain `'`, and the stored names use that form, e.g. `Müller'sches Volksbad`.
 
 ## Table notes
 
@@ -121,8 +121,8 @@ erDiagram
 
 | Index | Table | Columns | Purpose |
 |-------|-------|---------|---------|
-| `idx_track_pools_pool_dtime` | track_pools | `(pool_id, dtime)` UNIQUE | One reading per pool per second (migration 015) |
-| `idx_track_pools_pool_id_dtime` | track_pools | `(pool_id, dtime, utility)` | Covering index for per-pool time-range queries (migrations 006/007) |
+| `idx_track_pools_pool_dtime` | track_pools | `(pool_id, dtime)` UNIQUE | One reading per pool per second |
+| `idx_track_pools_pool_id_dtime` | track_pools | `(pool_id, dtime, utility)` | Covering index for per-pool time-range queries |
 | `idx_track_pools_dtime` | track_pools | `(dtime)` | Time-range queries across all pools |
 | `idx_weather_dtime` | weather | `(dtime)` | Time-range queries |
 | `idx_weather_forecast_dtime` | weather_forecast | `(dtime)` UNIQUE | One forecast point per timestamp, the conflict target of `INSERT OR REPLACE` |
@@ -144,43 +144,33 @@ ml-training writes its models to the `model_data` volume, not to the database.
 
 ## Maintenance
 
-- **`PRAGMA auto_vacuum = INCREMENTAL`** is set by `db-init` (migration 005 converts older databases).
+- **`PRAGMA auto_vacuum = INCREMENTAL`** is set by `db-init`.
 - **Full `VACUUM`** runs once a week, Sundays at 03:00 UTC, from the weather-forecast-scraper.
-- **No retention policy.** `track_pools` and `weather` keep their full history. The former db-cleanup service was removed on purpose (migration 002). Only `weather_forecast` is pruned.
+- **No retention policy.** `track_pools` and `weather` keep their full history. The former db-cleanup service was removed on purpose. Only `weather_forecast` is pruned.
 - `sqlite_sequence` is SQLite's internal table for the `AUTOINCREMENT` counters.
 
 ## Migrations
 
-Schema and data changes are applied as numbered migration scripts in `migrations/`. Each script is idempotent (safe to run more than once) and follows the same pattern:
+`db-init` creates the current schema, so a new install needs no migrations. The earlier scripts 001–020 were applied to the live database and then removed; they are still in git history (`git show 494fc20:migrations/`).
 
-1. Stop running services
-2. Apply schema changes via a Python or SQLite session inside a container
-3. Restart services
+If an existing database needs a schema or data change, update `db-init` as well, so new installs get it, and add a numbered script `migrations/<NNN>_<name>.sh` that is safe to run more than once. Minimal example, using the Python in the `ml-training` image:
 
 ```bash
-docker compose build
-bash migrations/<NNN>_<name>.sh            # apply
-bash migrations/<NNN>_<name>.sh --dry-run  # preview only (013 and later)
+#!/bin/bash
+# Migration 021: add predictions.example
+docker compose run --rm --entrypoint python ml-training -c "
+import os, sqlite3
+conn = sqlite3.connect(os.environ['DB_PATH'])
+if 'example' not in [r[1] for r in conn.execute('PRAGMA table_info(predictions)')]:
+    conn.execute('ALTER TABLE predictions ADD COLUMN example TEXT')
+    conn.commit()
+"
 ```
 
-Flags differ between scripts: 007–011 expect `--up`, 001 `--rebuild`, and 014 also takes `--days N`. The usage block at the top of each script lists its flags.
+Back up the database first (see *Backend Maintenance* in the [README](README.md)), then run the script with the services stopped, before deploying images that depend on the change:
 
-| # | Kind | Change |
-|---|------|--------|
-| 001 | data | Rebuild `daily_avg_cache` with Berlin-time slots instead of UTC |
-| 002 | — | No-op: records the deliberate removal of the db-cleanup service |
-| 003 | schema | Replace `predictions` with the trend schema |
-| 004 | schema | Add `predictions.pred_series` |
-| 005 | pragma | Enable `auto_vacuum = INCREMENTAL` |
-| 006 | index | Extend the `track_pools` index to a covering index |
-| 007 | schema | Normalise pool names and weather types into the `pools` / `weather_types` lookup tables |
-| 008–011 | data | Fix closed-state utility (0 → 100) for Freibäder, Michaelibad, Südbad, Volksbad; remove ghost pools |
-| 012 | data | Backfill missing weather history |
-| 013 | data | Normalise utility during closed hours |
-| 014 | data | Backfill confirmed closed-hours gaps at night |
-| 015 | index | Add `UNIQUE(pool_id, dtime)` to `track_pools` |
-| 016 | data | Remove site-wide-glitch 0% samples |
-| 017 | data | Remove false-empty ("closed") glitch samples |
-| 018 | schema | Add `p25_`, `median_`, `p75_utilization` to `daily_avg_cache` |
-| 019 | schema | Add `recent_median_utilization` to `daily_avg_cache` |
-| 020 | data | Merge pools whose names differ only in apostrophes (the split `Müller'sches` / `Müller’sches Volksbad`) and store the canonical spelling |
+```bash
+docker compose stop
+bash migrations/021_example.sh
+docker compose start
+```

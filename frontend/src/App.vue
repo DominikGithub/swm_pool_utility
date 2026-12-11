@@ -236,7 +236,7 @@ function setCookie(name, value, days = 365) {
 }
 
 // Same folding as pool-scraper's canonicalPoolName, so a favourite saved under
-// an older spelling ("Müller’sches Volksbad", renamed by migration 020) still
+// an older spelling ("Müller’sches Volksbad") still
 // finds its pool.
 const canonicalPoolName = name => name.trim().replace(/[‘’]/g, "'")
 

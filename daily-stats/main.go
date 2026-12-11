@@ -66,7 +66,7 @@ type accumulator struct {
 }
 
 // poolSchedule is one entry of frontend/src/data/pool-opening-hours.json, the
-// opening-hours source of truth shared with the heatmap and migrations 013/014.
+// opening-hours source of truth shared with the heatmap.
 // Days are Monday-first [firstOpenSlot, firstClosedSlot) in 30-minute slots.
 type poolSchedule struct {
 	Match []string `json:"match"`
