@@ -1,0 +1,32 @@
+# Builds every service in docker-compose.yml and pushes it to GHCR 
+# ghcr.io/dominikgithub/swm_pool_utility/<service>:latest
+name: build-images
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "res/**", "migrations/**", "LICENSE"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# A newer push cancels an older run, so an older build can not overwrite :latest.
+concurrency:
+  group: images
+  cancel-in-progress: true
+
+jobs:
+  build-push:
+    # Builds amd64 images.
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # bake reads the compose file: builds all services with build:, skips odb-init.
+      - run: docker buildx bake -f docker-compose.yml --push

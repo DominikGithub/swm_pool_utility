@@ -30,6 +30,7 @@ services:
         max-file: "3"
 
   api:
+    image: ghcr.io/dominikgithub/swm_pool_utility/api:latest
     build: ./api
     volumes:
       - db_data:/data
@@ -48,6 +49,7 @@ services:
       retries: 3
 
   pool-scraper:
+    image: ghcr.io/dominikgithub/swm_pool_utility/pool-scraper:latest
     build: ./pool-scraper
     volumes:
       - db_data:/data
@@ -61,6 +63,7 @@ services:
         max-file: "3"
 
   weather-scraper:
+    image: ghcr.io/dominikgithub/swm_pool_utility/weather-scraper:latest
     build: ./weather
     volumes:
       - db_data:/data
@@ -74,6 +77,7 @@ services:
         max-file: "3"
 
   daily-stats:
+    image: ghcr.io/dominikgithub/swm_pool_utility/daily-stats:latest
     build: ./daily-stats
     volumes:
       - db_data:/data
@@ -89,6 +93,7 @@ services:
         max-file: "3"
 
   frontend:
+    image: ghcr.io/dominikgithub/swm_pool_utility/frontend:latest
     build: ./frontend
     ports:
       - "8086:80"
@@ -102,6 +107,7 @@ services:
       - api
 
   weather-forecast-scraper:
+    image: ghcr.io/dominikgithub/swm_pool_utility/weather-forecast-scraper:latest
     build: ./weather-forecast
     volumes:
       - db_data:/data
@@ -115,6 +121,7 @@ services:
         max-file: "3"
 
   ml-prediction:
+    image: ghcr.io/dominikgithub/swm_pool_utility/ml-prediction:latest
     build: ./ml-prediction
     volumes:
       - db_data:/data
@@ -132,6 +139,7 @@ services:
       - weather-forecast-scraper
 
   ml-training:
+    image: ghcr.io/dominikgithub/swm_pool_utility/ml-training:latest
     build: ./ml-training
     volumes:
       - db_data:/data
