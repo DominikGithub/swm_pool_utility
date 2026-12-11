@@ -33,6 +33,9 @@ PREDICTION_HORIZON_HOURS = 2
 PREDICTION_INTERVAL_MINUTES = 10
 PREDICTION_INTERVALS_1H = 60 // PREDICTION_INTERVAL_MINUTES  # 1 hour ahead  → preds index PREDICTION_INTERVALS_1H-1
 PREDICTION_INTERVALS_2H = 120 // PREDICTION_INTERVAL_MINUTES  # 2 hours ahead → preds index PREDICTION_INTERVALS_2H-1
+# Raw readings loaded per pool and cycle (about 6.5 h).  The features look back
+# at most 60 min, so this leaves room for gaps and same-slot duplicates.
+READINGS_PER_POOL = 40
 MODEL_VERSION = datetime.now().strftime("%Y%m%d%H%M%S")
 # Must match FEATURE_VERSION in ml-training/train.py.  Model files built for
 # another version are skipped, so a feature change never mixes old models with
@@ -127,7 +130,12 @@ def load_models():
             print(f"  Skipping {fname}: feature version {version}, expected {FEATURE_VERSION} "
                   f"(waiting for ml-training to retrain it)")
             continue
-        models[raw] = bundle["model"]
+        model = bundle["model"]
+        # train.py fits with n_jobs=-1.  Here every predict() call is a single
+        # row (12 chained steps per pool), and starting parallel workers for
+        # one row costs far more than walking the 100 trees in one thread.
+        model.set_params(n_jobs=1)
+        models[raw] = model
         print(f"  Loaded model: {raw}")
 
     # Map normalized names to DB pool names
@@ -156,14 +164,27 @@ def load_models():
 # ── Load latest readings per pool ────────────────────────────────────────────
 
 def load_latest_readings():
+    """Return the newest READINGS_PER_POOL readings of each pool, oldest first.
+
+    Runs one query per pool, each a short backward walk of the covering index
+    on track_pools(pool_id, dtime, utility). track_pools keeps its full
+    history, so reading the whole table every cycle would grow without bound.
+    """
     conn = sqlite3.connect(DB_PATH)
-    df = pd.read_sql_query("""
-        SELECT p.name, tp.dtime, tp.utility
-        FROM track_pools tp JOIN pools p ON tp.pool_id = p.id
-        ORDER BY p.name, tp.dtime DESC
-    """, conn, parse_dates=["dtime"])
+    rows = []
+    for pool_id, pool_name in conn.execute("SELECT id, name FROM pools").fetchall():
+        rows.extend(
+            (pool_name, dtime, utility)
+            for dtime, utility in conn.execute(
+                "SELECT dtime, utility FROM track_pools "
+                "WHERE pool_id = ? ORDER BY dtime DESC LIMIT ?",
+                (pool_id, READINGS_PER_POOL),
+            )
+        )
     conn.close()
 
+    df = pd.DataFrame(rows, columns=["name", "dtime", "utility"])
+    df["dtime"] = pd.to_datetime(df["dtime"])
     if df["dtime"].dt.tz is not None:
         df["dtime"] = df["dtime"].dt.tz_convert("UTC").dt.tz_localize(None)
     df["utilization"] = 100 - df["utility"]
@@ -171,7 +192,7 @@ def load_latest_readings():
     latest = {}
     for pool_name, grp in df.groupby("name"):
         grp = grp.sort_values("dtime")
-        latest[pool_name] = snap_to_grid(grp.tail(40)[["dtime", "utilization"]])
+        latest[pool_name] = snap_to_grid(grp[["dtime", "utilization"]])
     return latest
 
 
@@ -181,11 +202,7 @@ def snap_to_grid(readings):
 
     The scraper writes in the first seconds of a slot (e.g. 14:00:09), while the
     forecast steps sit exactly on the grid (now is floored, so the first step is
-    14:10:00).  build_features looks up "the reading at or before ft − 10 min",
-    i.e. at or before 14:00:00, which on raw timestamps skipped the newest
-    reading and anchored every forecast on the reading from 10 minutes earlier.
-    ml-training/train.py snaps its readings the same way, so every lag and
-    rolling window covers the same readings in training and serving.
+    14:10:00).
     """
     snapped = readings.assign(dtime=readings["dtime"].dt.floor("10min"))
     snapped = snapped.drop_duplicates("dtime", keep="last")
@@ -266,7 +283,7 @@ def build_features(pool_name, ft, wf, readings, hol_set, avg_cache):
     }
 
 
-def predict_pool(pool_name, model, latest_readings, weather_df):
+def predict_pool(pool_name, model, latest_readings, weather_df, hol_set, avg_cache):
     readings = latest_readings.get(pool_name)
     if readings is None or len(readings) < 3:
         return None
@@ -275,31 +292,7 @@ def predict_pool(pool_name, model, latest_readings, weather_df):
     now_utc = pd.Timestamp.now("UTC").floor("10min").tz_localize(None)
     future_times = future_timestamps(now_utc, PREDICTION_HORIZON_HOURS, PREDICTION_INTERVAL_MINUTES)
 
-    hol_set = get_german_holidays([now_utc.year, now_utc.year + 1])
-    avg_cache = load_avg_cache()
-
     current_util = float(readings["utilization"].iloc[-1])
-
-    # ── Autoregressive chaining ───────────────────────────────────────────────
-    # Root cause of the U / inverted-U shape in predictions:
-    #
-    # The old approach batch-predicted all N future steps from the same frozen
-    # snapshot of actual readings.  For step t+20m, util_lag_10m was still the
-    # current actual reading (no predicted point existed at t+10m yet).  Only
-    # the temporal features (hour, minute) differed between steps, so the model
-    # had to produce deltas from an inconsistent context — causing oscillation
-    # between positive and negative deltas across the horizon.
-    #
-    # Fix: after each step, append the predicted value to an augmented copy of
-    # the readings.  The next step then sees a lag window that reflects where
-    # the model predicted the pool to be, not a frozen snapshot of the past.
-    #
-    # This is consistent with the training objective (delta = util_t − util_t-10m):
-    # at step k, base_util is the predicted value from step k-1, so
-    # pred_util = base_util + delta is exactly the same relationship.
-    #
-    # No retraining required — the model still predicts Δ(utilisation); only
-    # the lag features it receives are now internally consistent across steps.
     augmented = readings[["dtime", "utilization"]].copy()
 
     preds = []
@@ -412,9 +405,15 @@ def model_mtimes():
 
 
 def run_prediction_cycle(models, latest_readings, weather_df):
+    # Same for every pool, so built once per cycle: the holiday calendar takes
+    # about 60 ms, and daily_avg_cache holds 1008 rows per pool.
+    year = pd.Timestamp.now("UTC").year
+    hol_set = get_german_holidays([year, year + 1])
+    avg_cache = load_avg_cache()
+
     count = 0
     for pool_name, model in sorted(models.items()):
-        pred = predict_pool(pool_name, model, latest_readings, weather_df)
+        pred = predict_pool(pool_name, model, latest_readings, weather_df, hol_set, avg_cache)
         if pred is not None:
             save_predictions(pred)
             count += 1

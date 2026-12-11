@@ -93,6 +93,60 @@ The heatmap view shows the **weekly utilization pattern** across 30min time slot
 
 ## Services
 
+```mermaid
+flowchart TD
+    subgraph sources["External sources"]
+        swm(["SWM Bäder website<br/>swm.de/baeder/auslastung"])
+        meteo(["Open-Meteo API"])
+    end
+
+    subgraph collectors["Collectors"]
+        poolScraper["pool-scraper<br/>Go · every 10 min"]
+        weatherScraper["weather-scraper<br/>Go · hourly"]
+        forecastScraper["weather-forecast-scraper<br/>Go · hourly"]
+    end
+
+    trackPools[("track_pools")]
+    weather[("weather")]
+    forecast[("weather_forecast")]
+
+    hours[/"pool-opening-hours.json"/]
+    dailyStats["daily-stats<br/>Go · hourly"]
+    dailyAvg[("daily_avg_cache")]
+
+    training["ml-training<br/>Python · daily 02:00 Berlin"]
+    models[("model_data volume<br/>one model per pool")]
+    prediction["ml-prediction<br/>Python · every 10 min"]
+    predictions[("predictions")]
+
+    subgraph dashboard["Dashboard"]
+        api["api<br/>Go/Gin · port 8085"]
+        frontend["frontend<br/>Vue.js on nginx · port 8086"]
+    end
+
+    browser(["Browser"])
+
+    swm --> poolScraper --> trackPools
+    meteo --> weatherScraper --> weather
+    meteo --> forecastScraper --> forecast
+
+    trackPools --> dailyStats
+    hours -.-> dailyStats
+    dailyStats --> dailyAvg
+
+    trackPools & weather & dailyAvg --> training
+    training --> models
+
+    trackPools & forecast & dailyAvg & models --> prediction
+    prediction --> predictions
+
+    trackPools & weather & dailyAvg & predictions --> api
+    api -->|"/api, proxied by nginx"| frontend
+    frontend --> browser
+```
+
+Arrows show the direction data flows. The cylinders are tables in the one SQLite file on the `db_data` volume, except `model_data`, the volume that holds the trained models. Left out to keep the graph readable: the lookup tables `pools` and `weather_types`, and the one-shot `db-init` service that creates the schema. [DATABASE.md](DATABASE.md#writers-and-readers) lists every table's writers and readers.
+
 | Service | Technology | Description |
 |---------|------------|-------------|
 | **api** | Go/Gin | REST API serving pool utilization, weather, and prediction data |
